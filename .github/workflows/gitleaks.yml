@@ -1,0 +1,65 @@
+name: Secret scan
+
+# gitleaks over the commits a pull request adds, and over each push to main. Fails on any finding, so a secret is
+# caught before it reaches main. This is our secret check in place of GitHub push protection (a paid add-on on
+# private repos). The CLI is pinned by version and SHA-256 and downloaded straight from the gitleaks release, not
+# gitleaks-action, which needs a paid licence for organisations. A finding prints the rule, file and commit, never
+# the secret (--redact). A false positive goes in .gitleaksignore (its fingerprint, with a comment saying why),
+# which needs a code-owner review. An inline `gitleaks:allow` comment does not count (--ignore-gitleaks-allow): any
+# pull request could add one to silence its own finding. A merge commit's own changes are not scanned (git log shows
+# no diff for it); fine while pull requests are squash-merged, revisit if merge commits are allowed on main.
+#
+# The same file, version and checksum are used in every sorena-labs repo; update them together.
+# Full history, locally: gitleaks git --redact .
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+concurrency:
+  group: secret-scan-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks
+        env:
+          VERSION: 8.30.1
+          # gitleaks_8.30.1_linux_arm64.tar.gz in gitleaks_8.30.1_checksums.txt
+          SHA256: e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+        run: |
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -sSfL --retry 3 -o "$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_arm64.tar.gz"
+          echo "${SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" version
+      - name: Scan the new commits
+        env:
+          # A pull request: the commits on its branch since it left the base. A push: the commits it added. A push
+          # with no previous commit (a new branch), or whose previous commit is not in the clone (a force-push), or
+          # with no common ancestor scans everything reachable from HEAD.
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          range="$HEAD"
+          if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${BASE}^{commit}" 2>/dev/null \
+            && fork="$(git merge-base "$BASE" "$HEAD")"; then
+            range="${fork}..$HEAD"
+          fi
+          echo "Scanning $range"
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --verbose --ignore-gitleaks-allow --log-opts="$range" .

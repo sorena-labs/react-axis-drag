@@ -1,0 +1,3 @@
+# gitleaks allowlists: a pull request could otherwise switch off its own secret scan.
+/.gitleaksignore       @jalalazimi
+/.gitleaks.toml        @jalalazimi
